@@ -8,11 +8,14 @@ pub enum ClientMessage {
     SendMessage { room: String, text: String },
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
+#[derive(Serialize, PartialEq, Debug, Clone)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Message { room: String, text: String },
     Error { message: String },
+    Joined { room: String },
+    Left { room: String },
 }
 
 #[cfg(test)]
