@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast::{self, Receiver, Sender};
 
 use crate::protocol::ServerMessage;
@@ -7,46 +7,64 @@ use crate::protocol::ServerMessage;
 const MAX_CHANNEL_MESSAGES: usize = 10;
 
 #[derive(Clone)]
-struct Registry {
+struct SharedTable {
     shared_table: Arc<Mutex<HashMap<String, Sender<ServerMessage>>>>,
 }
 
-struct RoomGuard {
-    shared_table: Arc<Mutex<HashMap<String, Sender<ServerMessage>>>>,
+impl SharedTable {
+    fn new() -> Self {
+        Self {
+            shared_table: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+    pub fn remove_if_no_receivers(&self, room: &str) {
+        let mut lock_st = match self.shared_table.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+
+        let receiver_count = match lock_st.get(room) {
+            Some(s) => s.receiver_count(),
+
+            None => 0,
+        };
+
+        if receiver_count == 0 {
+            lock_st.remove(room);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Sender<ServerMessage>>> {
+        self.shared_table.lock().unwrap()
+    }
+}
+
+#[derive(Clone)]
+pub struct Registry {
+    shared_table: SharedTable,
+}
+
+pub struct RoomGuard {
+    shared_table: SharedTable,
     receiver: Option<Receiver<ServerMessage>>,
     room: String,
 }
 
 #[derive(Debug)]
-enum PublishError {
+pub enum PublishError {
     RoomNotFound,
     NoSubscribers,
 }
 
 impl Drop for RoomGuard {
     fn drop(&mut self) {
-        let mut lock_st = match self.shared_table.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-
-        let take_receiver = self.receiver.take();
-        drop(take_receiver);
-
-        let count_sender = match lock_st.get(&self.room) {
-            Some(s) => s.receiver_count(),
-
-            None => 0,
-        };
-
-        if count_sender == 0 {
-            lock_st.remove(&self.room);
-        }
+        drop(self.receiver.take());
+        self.shared_table.remove_if_no_receivers(&self.room);
     }
 }
 
 impl RoomGuard {
-    async fn recv(&mut self) -> Result<ServerMessage, broadcast::error::RecvError> {
+    pub async fn recv(&mut self) -> Result<ServerMessage, broadcast::error::RecvError> {
         self.receiver
             .as_mut()
             .expect("RoomGuard receiver missing")
@@ -54,6 +72,7 @@ impl RoomGuard {
             .await
     }
 
+    #[cfg(test)]
     fn try_recv(&mut self) -> Result<ServerMessage, broadcast::error::TryRecvError> {
         self.receiver
             .as_mut()
@@ -63,14 +82,14 @@ impl RoomGuard {
 }
 
 impl Registry {
-    fn new() -> Registry {
+    pub fn new() -> Self {
         Registry {
-            shared_table: (Arc::new(Mutex::new(HashMap::new()))),
+            shared_table: SharedTable::new(),
         }
     }
 
-    fn join(&self, room: &str) -> RoomGuard {
-        let mut lock_st = self.shared_table.lock().unwrap();
+    pub fn join(&self, room: &str) -> RoomGuard {
+        let mut lock_st = self.shared_table.lock();
 
         let room_connect = lock_st.entry(room.to_string()).or_insert_with(|| {
             let (tx, _rx) = broadcast::channel::<ServerMessage>(MAX_CHANNEL_MESSAGES);
@@ -78,14 +97,14 @@ impl Registry {
         });
 
         RoomGuard {
-            shared_table: Arc::clone(&self.shared_table),
+            shared_table: self.shared_table.clone(),
             receiver: Some(room_connect.subscribe()),
             room: room.to_string(),
         }
     }
 
-    fn publish(&self, room: &str, mess: ServerMessage) -> Result<(), PublishError> {
-        let lock_st = self.shared_table.lock().unwrap();
+    pub fn publish(&self, room: &str, mess: ServerMessage) -> Result<(), PublishError> {
+        let lock_st = self.shared_table.lock();
 
         match lock_st.get(room) {
             Some(s) => {
@@ -93,19 +112,18 @@ impl Registry {
 
                 drop(lock_st);
 
-                match clone_sender.send(mess) {
-                    Ok(_) => Ok(()),
-
-                    Err(_) => Err(PublishError::NoSubscribers),
-                }
+                clone_sender
+                    .send(mess)
+                    .map(|_| ())
+                    .map_err(|_| PublishError::NoSubscribers)
             }
             None => Err(PublishError::RoomNotFound),
         }
     }
 
     #[cfg(test)]
-    fn room_count(&self) -> usize {
-        let lock_st = self.shared_table.lock().unwrap();
+    pub(crate) fn room_count(&self) -> usize {
+        let lock_st = self.shared_table.lock();
 
         lock_st.len()
     }
