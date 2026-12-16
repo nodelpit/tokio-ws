@@ -9,14 +9,15 @@ use tokio_tungstenite::{
     {MaybeTlsStream, WebSocketStream},
 };
 
-use tokio_ws::run;
+use tokio_ws::{Config, run};
 
 async fn spawn_server() -> String {
+    let config = Config::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
     tokio::spawn(async move {
-        run(listener).await;
+        run(listener, config).await;
     });
 
     format!("ws://{}", addr)
