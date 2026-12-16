@@ -2,9 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast::{self, Receiver, Sender};
 
+use crate::Config;
 use crate::protocol::ServerMessage;
-
-const MAX_CHANNEL_MESSAGES: usize = 10;
 
 #[derive(Clone)]
 struct SharedTable {
@@ -47,7 +46,7 @@ pub struct Registry {
 pub struct RoomGuard {
     shared_table: SharedTable,
     receiver: Option<Receiver<ServerMessage>>,
-    room: String,
+    pub room: String,
 }
 
 #[derive(Debug)]
@@ -88,11 +87,11 @@ impl Registry {
         }
     }
 
-    pub fn join(&self, room: &str) -> RoomGuard {
+    pub fn join(&self, room: &str, config: Config) -> RoomGuard {
         let mut lock_st = self.shared_table.lock();
 
         let room_connect = lock_st.entry(room.to_string()).or_insert_with(|| {
-            let (tx, _rx) = broadcast::channel::<ServerMessage>(MAX_CHANNEL_MESSAGES);
+            let (tx, _rx) = broadcast::channel::<ServerMessage>(config.broadcast_capacity);
             tx
         });
 
@@ -137,14 +136,15 @@ mod tests {
     #[test]
     fn join_non_existant_room_creates_one() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let _recv1 = registry.join("room1");
+        let _recv1 = registry.join("room1", config);
 
         let room_count = registry.room_count();
 
         assert_eq!(room_count, 1);
 
-        let _recv2 = registry.join("room1");
+        let _recv2 = registry.join("room1", config);
 
         let room_count = registry.room_count();
 
@@ -154,9 +154,10 @@ mod tests {
     #[tokio::test]
     async fn two_subscriber_recv_same_mess() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let mut recv1 = registry.join("room1");
-        let mut recv2 = registry.join("room1");
+        let mut recv1 = registry.join("room1", config);
+        let mut recv2 = registry.join("room1", config);
 
         let mess = ServerMessage::Message {
             room: "room1".into(),
@@ -175,9 +176,10 @@ mod tests {
     #[tokio::test]
     async fn room2_member_shouldnt_recv_room1_mess() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let mut recv1 = registry.join("room1");
-        let mut recv2 = registry.join("room2");
+        let mut recv1 = registry.join("room1", config);
+        let mut recv2 = registry.join("room2", config);
 
         let mess = ServerMessage::Message {
             room: "room1".into(),
@@ -200,9 +202,10 @@ mod tests {
     #[test]
     fn member_leave_room_shouldnt_delete_it() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let recv1 = registry.join("room1");
-        let _recv2 = registry.join("room1");
+        let recv1 = registry.join("room1", config);
+        let _recv2 = registry.join("room1", config);
 
         drop(recv1);
 
@@ -214,8 +217,9 @@ mod tests {
     #[test]
     fn last_member_leave_delete_room() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let recv1 = registry.join("room1");
+        let recv1 = registry.join("room1", config);
 
         drop(recv1);
 
@@ -227,8 +231,9 @@ mod tests {
     #[test]
     fn join_room_after_delete_recreate_it() {
         let registry = Registry::new();
+        let config = Config::default();
 
-        let recv1 = registry.join("room1");
+        let recv1 = registry.join("room1", config);
 
         drop(recv1);
 
@@ -236,7 +241,7 @@ mod tests {
 
         assert_eq!(room_count, 0);
 
-        let _recv2 = registry.join("room1");
+        let _recv2 = registry.join("room1", config);
 
         let room_count = registry.room_count();
 
@@ -262,6 +267,8 @@ mod tests {
         const N: usize = 100;
 
         let registry = Registry::new();
+        let config = Config::default();
+
         let mut task_list = Vec::new();
 
         let barrier1 = Arc::new(Barrier::new(N + 1));
@@ -273,7 +280,7 @@ mod tests {
             let barrier2_clone = Arc::clone(&barrier2);
 
             let t = tokio::spawn(async move {
-                let _recv1 = registry_clone.join("room1");
+                let _recv1 = registry_clone.join("room1", config);
 
                 barrier1_clone.wait().await;
                 barrier2_clone.wait().await;
