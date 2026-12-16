@@ -16,6 +16,7 @@ pub enum ServerMessage {
     Error { message: String },
     Joined { room: String },
     Left { room: String },
+    Lagged { room: String, missed: usize },
 }
 
 #[cfg(test)]
