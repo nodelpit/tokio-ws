@@ -36,7 +36,7 @@ async fn serve(listener: TcpListener, registry: Registry, config: Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use tokio::time::Duration;
 
     use futures_util::{Sink, SinkExt, Stream, StreamExt};
 
@@ -47,7 +47,7 @@ mod tests {
         tungstenite::{Error, Message},
     };
 
-    async fn send_json<W>(message: &str, ws: &mut W)
+    pub(crate) async fn send_json<W>(message: &str, ws: &mut W)
     where
         W: Sink<Message> + Unpin,
         W::Error: std::fmt::Debug,
@@ -55,16 +55,26 @@ mod tests {
         ws.send(Message::Text(message.into())).await.unwrap();
     }
 
-    async fn receive_json<S>(ws: &mut S) -> serde_json::Value
+    pub(crate) async fn receive_json<S>(ws: &mut S) -> serde_json::Value
     where
         S: Stream<Item = Result<Message, Error>> + Unpin,
     {
-        let message = match ws.next().await.unwrap() {
-            Ok(Message::Text(msg)) => msg,
-            _ => panic!("Expected a text message"),
-        };
-
-        serde_json::from_str(&message).unwrap()
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(msg))) => {
+                    return serde_json::from_str(&msg).unwrap();
+                }
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {
+                    continue;
+                }
+                Some(Ok(Message::Close(_))) => {
+                    panic!("WebSocket closed before receiving JSON");
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(err)) => panic!("WebSocket error: {err}"),
+                None => panic!("WebSocket stream ended"),
+            }
+        }
     }
 
     #[tokio::test]
