@@ -9,6 +9,7 @@ use tokio_tungstenite::{
     {MaybeTlsStream, WebSocketStream},
 };
 
+use tokio_util::bytes::Bytes;
 use tokio_ws::{Config, run};
 
 async fn spawn_server() -> String {
@@ -305,4 +306,34 @@ async fn close_cleanly() {
 
     let result = ws.next().await;
     assert!(result.is_none() || matches!(result, Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
+async fn send_ping_receive_pong() {
+    let url = spawn_server().await;
+
+    let (mut ws, _) = connect_async(url.clone()).await.unwrap();
+
+    join_room_and_verify_join("rust", &mut ws).await;
+
+    let payload = Bytes::from_static(b"hello");
+    ws.send(Message::Ping(payload.clone())).await.unwrap();
+
+    timeout(Duration::from_secs(1), async {
+        while let Some(message) = ws.next().await {
+            match message {
+                Ok(Message::Ping(_)) => {}
+                Ok(Message::Pong(received_payload)) => {
+                    assert_eq!(received_payload, payload);
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => panic!("WebSocket error: {err}"),
+            }
+        }
+
+        panic!("WebSocket stream closed before receiving Pong");
+    })
+    .await
+    .expect("Timed out waiting for Pong");
 }

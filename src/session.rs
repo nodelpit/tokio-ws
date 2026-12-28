@@ -1,9 +1,10 @@
 use futures_util::{Sink, SinkExt, StreamExt};
 use std::collections::{HashMap, hash_map::Entry};
+use std::pin::Pin;
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::timeout;
+use tokio::time::{Instant, MissedTickBehavior, Sleep, interval_at, sleep, timeout};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use crate::config::Config;
@@ -20,9 +21,24 @@ where
     W::Error: std::error::Error + Send + Sync + 'static,
 {
     let serialized = serde_json::to_string(&response)?;
+
     let tram_ws_message = Message::Text(serialized.into());
 
-    timeout(config.write_timeout, write.send(tram_ws_message))
+    send_ws_frame(write, tram_ws_message, config).await?;
+
+    Ok(())
+}
+
+async fn send_ws_frame<W>(
+    write: &mut W,
+    response: Message,
+    config: Config,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    timeout(config.write_timeout, write.send(response))
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)??;
 
@@ -166,6 +182,10 @@ where
     }
 }
 
+fn reset_idle_timeout(config: Config, sleep: Pin<&mut Sleep>) {
+    sleep.reset(Instant::now() + config.idle_timeout);
+}
+
 pub async fn run(stream: TcpStream, registry: Registry, config: Config) {
     let ws_stream = match accept_async(stream).await {
         Ok(ws) => {
@@ -185,34 +205,48 @@ pub async fn run(stream: TcpStream, registry: Registry, config: Config) {
 
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(config.outbound_capacity);
 
+    let sleep = sleep(config.idle_timeout);
+    tokio::pin!(sleep);
+
+    let start = Instant::now() + config.ping_interval;
+    let mut interval = interval_at(start, config.ping_interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             client_message_to_server = read.next() => {
                 match client_message_to_server {
-                    Some(Ok(message)) => match message {
-                        Message::Text(ref text) => {
-                            match serde_json::from_str::<ClientMessage>(text) {
-                                Ok(client_message) => {
-                                    if let Err(e) = handle_client_message(
-                                        &mut write, &registry, config, &mut set, &mut subscribers_table, &tx, client_message,
-                                    ).await {
-                                        println!("Error while handling client message: {e}");
-                                        break;
+                    Some(Ok(message)) => {
+                        if !matches!(message, Message::Close(_)) {
+                            reset_idle_timeout(config, sleep.as_mut());
+                        }
+                        match message {
+                            Message::Text(ref text) => {
+                                match serde_json::from_str::<ClientMessage>(text) {
+                                    Ok(client_message) => {
+                                        if let Err(e) = handle_client_message(
+                                            &mut write, &registry, config, &mut set, &mut subscribers_table, &tx, client_message,
+                                        ).await {
+                                            println!("Error while handling client message: {e}");
+                                            break;
+                                        }
                                     }
-                                }
-                                Err(e) => {
-                                    let response = ServerMessage::Error {
-                                        message: format!("Deserialization error: {e}"),
-                                    };
-
-                                    if let Err(e) = send_server_message(&mut write, response, config).await {
-                                        println!("Error while sending server message: {e}");
-                                        break;
+                                    Err(e) => {
+                                        let response = ServerMessage::Error {
+                                            message: format!("Deserialization error: {e}"),
+                                        };
+                                        if let Err(e) = send_server_message(&mut write, response, config).await {
+                                            println!("Error while sending server message: {e}");
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Message::Close(_) => {
+                            Message::Binary(_) => { }
+                            Message::Ping(_) => { reset_idle_timeout(config, sleep.as_mut()); }
+                            Message::Pong(_) => { reset_idle_timeout(config, sleep.as_mut()); }
+
+                            Message::Close(_) => {
                             match timeout(config.write_timeout, write.close()).await {
                                 Ok(Ok(())) => {
                                     println!("connection closed");
@@ -229,9 +263,10 @@ pub async fn run(stream: TcpStream, registry: Registry, config: Config) {
                             }
                         }
                         _ => {
-                            println!("message not conform");
+                                println!("message not conform");
+                            }
                         }
-                    },
+                    }
                     Some(Err(err)) => {
                         println!("failed to read message: {err}");
                         break;
@@ -286,15 +321,39 @@ pub async fn run(stream: TcpStream, registry: Registry, config: Config) {
                     None => {}
                 }
             }
+
+            _wait_sleep_reset = &mut sleep => {
+                println!("Client idle timeout expired");
+                break;
+            }
+
+            _wait_tick = interval.tick() => {
+                let ping_frame = Message::Ping("PING".into());
+
+                if let Err(e) = send_ws_frame(&mut write, ping_frame, config).await {
+                    println!("Error while sending Ping: {e}");
+                    break;
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod test {
-    use tokio::time::Duration;
+    use std::sync::Arc;
+    use tokio::time::{Duration, sleep};
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+
+    use crate::serve;
+    use crate::tests::{receive_json, send_json};
 
     use super::*;
+
     #[tokio::test]
     async fn return_lagged_if_max_lost_messages_is_reached() {
         let registry = Registry::new();
@@ -304,6 +363,7 @@ mod test {
             broadcast_capacity: 8,
             outbound_capacity: 64,
             max_lost_messages: 2,
+            ..Default::default()
         };
 
         let room_guard = registry.join("rust", config);
@@ -390,5 +450,115 @@ mod test {
         assert_eq!(after_lag_message, new_message);
 
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dead_client_detected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let url = format!("ws://{}", addr);
+
+        let registry = Registry::new();
+        let config = Config {
+            write_timeout: Duration::from_millis(200),
+            broadcast_capacity: 8,
+            outbound_capacity: 64,
+            max_lost_messages: 2,
+            ping_interval: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(200),
+        };
+
+        let registry_clone = registry.clone();
+
+        tokio::spawn(async move {
+            serve(listener, registry_clone, config).await;
+        });
+
+        let (mut ws, _) = connect_async(url.clone()).await.unwrap();
+
+        let join_room_solo = r#"{"type":"join","room":"solo"}"#;
+        send_json(join_room_solo, &mut ws).await;
+        let response = receive_json(&mut ws).await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({
+                "type": "joined",
+                "room": "solo",
+            })
+        );
+
+        timeout(Duration::from_secs(1), async {
+            while registry.room_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Dead client was not disconnected");
+
+        assert_eq!(registry.room_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn conserve_silent_alive_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let url = format!("ws://{}", addr);
+
+        let registry = Registry::new();
+        let config = Config {
+            write_timeout: Duration::from_millis(200),
+            broadcast_capacity: 8,
+            outbound_capacity: 64,
+            max_lost_messages: 2,
+            ping_interval: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(200),
+        };
+
+        let registry_clone = registry.clone();
+
+        tokio::spawn(async move {
+            serve(listener, registry_clone, config).await;
+        });
+
+        let (mut ws, _) = connect_async(url.clone()).await.unwrap();
+
+        let join_room_solo = r#"{"type":"join","room":"solo"}"#;
+        send_json(join_room_solo, &mut ws).await;
+        let response = receive_json(&mut ws).await;
+
+        assert_eq!(
+            response,
+            serde_json::json!({
+                "type": "joined",
+                "room": "solo",
+            })
+        );
+
+        let ping_count = Arc::new(AtomicUsize::new(0));
+        let ping_count_clone = Arc::clone(&ping_count);
+
+        let reader = tokio::spawn(async move {
+            while let Some(message) = ws.next().await {
+                match message {
+                    Ok(Message::Ping(_)) => {
+                        ping_count_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+
+        sleep(config.idle_timeout * 3).await;
+
+        assert_eq!(registry.room_count(), 1);
+        assert!(ping_count.load(Ordering::Relaxed) >= 2);
+
+        reader.abort();
+        let _ = reader.await;
     }
 }
